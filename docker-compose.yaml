@@ -1,0 +1,58 @@
+services:
+  mdnx-auto-dl:
+    image: ghcr.io/hypernylium/mdnx-auto-dl:latest
+    container_name: mdnx-auto-dl
+    restart: unless-stopped
+    volumes:
+
+      ####################
+      ### mdnx-auto-dl ###
+      ####################
+
+      # mdnx-auto-dl config location.
+      - ./appdata/config:/app/appdata/config:rw
+
+      # log file location
+      - ./appdata/logs:/app/appdata/logs:rw
+
+      # plex/jellyfin library storage location(s).
+      # Make sure you add the container path (e.g, "/data/Anime" part) to your config's destinations.<service>.dir
+      # and set a folder structure that matches what you have in your media server library
+      # Examples:
+      #- /mnt/plexdata/Anime:/data/Anime:rw 
+      #- /mnt/plexdata/TV Shows:/data/TV Shows:rw
+      - ./appdata/data/Anime:/data/Anime:rw
+      - ./appdata/data/TV Shows:/data/TV Shows:rw
+
+
+      ###########################
+      ### multi-downloader-nx ###
+      ###########################
+
+      # multi-downloader-nx linux x64 CLI binary ("aniDL" is the binary)
+      #- ./appdata/mdnx/aniDL:/app/appdata/bin/mdnx/aniDL:rw
+
+      # multi-downloader-nx config location
+      #- ./appdata/mdnx/config:/app/appdata/bin/mdnx/config:rw
+
+      ## Widevine
+      #- ./appdata/mdnx/widevine:/app/appdata/bin/mdnx/widevine:rw
+
+      ## Playready
+      #- ./appdata/mdnx/playready:/app/appdata/bin/mdnx/playready:rw
+
+
+      ##################
+      ### CardinalDL ###
+      ##################
+
+      # CardinalDL linux x64 CLI binary ("cardinaldl" is the binary, not a folder)
+      #- ./appdata/cardinaldl/cardinaldl:/app/appdata/bin/cardinaldl/cardinaldl:rw
+
+      # CardinalDL config dir (C:/Users/[user]/.cardinaldl/*)
+      #- ./appdata/cardinaldl/config:/app/appdata/bin/cardinaldl/config:rw
+
+    environment:
+      - UID=1000
+      - GID=1000
+      - TZ=America/New_York

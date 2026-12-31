@@ -1,0 +1,180 @@
+name: Build PR image
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  pull-requests: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      IMAGE: ${{ steps.vars.outputs.IMAGE }}
+      TAG: ${{ steps.vars.outputs.TAG }}
+      CREATED: ${{ steps.vars.outputs.CREATED }}
+      REF_NAME: ${{ steps.vars.outputs.REF_NAME }}
+      PR_NUMBER: ${{ steps.pr.outputs.PR_NUMBER }}
+      HEAD_SHA: ${{ steps.pr.outputs.HEAD_SHA }}
+      HEAD_REPO: ${{ steps.pr.outputs.HEAD_REPO }}
+    steps:
+      - name: Fetch PR info
+        id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          PR_JSON="$(gh api repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER})"
+
+          echo "HEAD_SHA=$(jq -r '.head.sha' <<<"$PR_JSON")" >> "$GITHUB_OUTPUT"
+          echo "HEAD_REF=$(jq -r '.head.ref' <<<"$PR_JSON")" >> "$GITHUB_OUTPUT"
+          echo "HEAD_REPO=$(jq -r '.head.repo.full_name' <<<"$PR_JSON")" >> "$GITHUB_OUTPUT"
+          echo "PR_NUMBER=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute image vars
+        id: vars
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_LC="${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=ghcr.io/${REPO_LC}" >> "$GITHUB_OUTPUT"
+          echo "TAG=pr-${{ steps.pr.outputs.PR_NUMBER }}" >> "$GITHUB_OUTPUT"
+          echo "CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "REF_NAME=refs/pull/${{ steps.pr.outputs.PR_NUMBER }}/head" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.prepare.outputs.HEAD_REPO }}
+          ref: ${{ needs.prepare.outputs.HEAD_SHA }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push by digest (${{ matrix.arch }})
+        id: docker_build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          pull: true
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          no-cache: true
+          outputs: type=image,name=${{ needs.prepare.outputs.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.title=${{ github.event.repository.name }}
+            org.opencontainers.image.description=${{ github.event.repository.description }}
+            org.opencontainers.image.source=${{ github.event.repository.html_url }}
+            org.opencontainers.image.licenses=${{ github.event.repository.license.spdx_id }}
+            org.opencontainers.image.created=${{ needs.prepare.outputs.CREATED }}
+            org.opencontainers.image.ref.name=${{ needs.prepare.outputs.REF_NAME }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.TAG }}
+
+      - name: Save digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.docker_build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+
+  merge:
+    needs: [ prepare, build ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        shell: bash
+        env:
+          IMAGE: ${{ needs.prepare.outputs.IMAGE }}
+          TAG: ${{ needs.prepare.outputs.TAG }}
+          TITLE: ${{ github.event.repository.name }}
+          DESCRIPTION: ${{ github.event.repository.description }}
+          SOURCE_URL: ${{ github.event.repository.html_url }}
+          LICENSES: ${{ github.event.repository.license.spdx_id }}
+          CREATED: ${{ needs.prepare.outputs.CREATED }}
+          REF_NAME: ${{ needs.prepare.outputs.REF_NAME }}
+        run: |
+          set -euo pipefail
+          SOURCES=()
+          for DIGEST_FILE in "${RUNNER_TEMP}"/digests/*; do
+            SOURCES+=("${IMAGE}@sha256:$(basename "${DIGEST_FILE}")")
+          done
+
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${TAG}" \
+            --annotation "index:org.opencontainers.image.title=${TITLE}" \
+            --annotation "index:org.opencontainers.image.description=${DESCRIPTION}" \
+            --annotation "index:org.opencontainers.image.source=${SOURCE_URL}" \
+            --annotation "index:org.opencontainers.image.licenses=${LICENSES}" \
+            --annotation "index:org.opencontainers.image.created=${CREATED}" \
+            --annotation "index:org.opencontainers.image.ref.name=${REF_NAME}" \
+            --annotation "index:org.opencontainers.image.version=${TAG}" \
+            "${SOURCES[@]}"
+
+      - name: Comment on PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh api \
+            --method POST \
+            repos/${GITHUB_REPOSITORY}/issues/${{ needs.prepare.outputs.PR_NUMBER }}/comments \
+            -f body=$'Docker image for this PR has been built. You can test it out here:\n```bash\ndocker pull ${{ needs.prepare.outputs.IMAGE }}:${{ needs.prepare.outputs.TAG }}\n```'
